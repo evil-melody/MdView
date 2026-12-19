@@ -5,7 +5,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { invoke, convertFileSrc } from '@tauri-apps/api/core'
 import { state, bumpTree, type OpenTab } from './store'
 import { resolveProfile } from './ai'
-import { loadConfig, saveConfig, scanDirectory, indexRoot, deletePath, renamePath, searchFiles, readText, writeText, writeFileBytes, readOfficeMd, aiChatStream, summarizeFiles, loadSummaries, clearSummaries, removeImageRecords, localizeHtmlFile, fileFingerprint } from './api'
+import { loadConfig, saveConfig, scanDirectory, indexRoot, deletePath, renamePath, searchFiles, readText, writeText, readFileBytes, writeFileBytes, readOfficeMd, aiChatStream, summarizeFiles, loadSummaries, clearSummaries, removeImageRecords, localizeHtmlFile, fileFingerprint } from './api'
 import type { FileEntry, AppConfig, NewFileType } from './types'
 import type { PageKey } from './store'
 import { KIND_LABEL } from './types'
@@ -25,7 +25,7 @@ import ConvertMenu from './components/ConvertMenu.vue'
 import { parseMarkdown, type MarkdownHeading } from './utils/markdown'
 import { clearLocalizeCache } from './utils/localize'
 import { buildViewer, viewerTypeFor, officeEditable } from './utils/viewer'
-import { convertFileFormat } from './utils/convert'
+import { convertFileFormat, convertLabel } from './utils/convert'
 import { exportMarkdownPdf } from './utils/exportPdf'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { revealItemInDir } from '@tauri-apps/plugin-opener'
@@ -569,54 +569,16 @@ async function handleImport(res: { path: string; title: string; dir?: string }) 
   showToast('已导入: ' + res.title)
 }
 
-/** 另存为：原生保存弹窗选位置，落盘后页签改指向新文件 */
-async function saveAsCurrent() {
-  const t = state.tabs.find((x) => x.entry.path === state.activeTabPath)
-  if (!t) return
-  const ext = (t.entry.ext || '').toLowerCase()
-  // PDF 是二进制增量编辑，另存为不能走文本通道（会把文件写成空内容）
-  if (ext === 'pdf') { showToast('PDF 保存会直接覆盖原文件'); return }
-  const target = await save({
-    defaultPath: t.entry.name,
-    filters: ext ? [{ name: ext.toUpperCase(), extensions: [ext] }] : []
-  })
-  if (typeof target !== 'string' || !target) return
-  try {
-    await writeText(target, t.content)
-  } catch (e) {
-    showToast('另存为失败: ' + String(e))
-    return
-  }
-  const name = target.split('/').pop() || target
-  t.entry = {
-    ...t.entry,
-    name,
-    path: target,
-    ext: (name.split('.').pop() || '').toLowerCase(),
-    kind: kindFromPath(target)
-  }
-  state.activeTabPath = target
-  state.selected = t.entry
-  t.dirty = false
-  bumpTree()
-  const dir = target.slice(0, target.lastIndexOf('/'))
-  if (dir && dir === state.currentDir) await openDir(dir)
-  await rebuildIndex(false)
-  showToast('已另存为: ' + name)
-}
-
-// ---- 转格式（「另存为」的跨格式形态；pdf 走前端所见即所得导出） ----
+// ---- 另存为（同格式换位置 + 跨格式转换的唯一入口；pdf 跨格式走前端所见即所得导出） ----
 const convertMenu = ref<{ entry: FileEntry; x: number; y: number } | null>(null)
 const converting = ref(false)
 
-/** 打开目标格式浮层：优先用触发元素位置（预览页头按钮），缺省用落地坐标（右键菜单） */
-function openConvertMenu(entry: FileEntry, ev?: MouseEvent) {
-  const rect = (ev?.currentTarget as HTMLElement | null)?.getBoundingClientRect()
-  if (rect) {
-    convertMenu.value = { entry, x: rect.left - 88, y: rect.bottom + 6 }
-  } else {
-    convertMenu.value = { entry, x: ev?.clientX ?? 24, y: ev?.clientY ?? 80 }
-  }
+/** 预览页头按钮入口：浮层挂在按钮下方 */
+function saveAsFromPane(ev: MouseEvent) {
+  if (!state.selected) return
+  const rect = (ev.currentTarget as HTMLElement | null)?.getBoundingClientRect()
+  if (rect) convertMenu.value = { entry: state.selected, x: rect.left - 88, y: rect.bottom + 6 }
+  else convertMenu.value = { entry: state.selected, x: ev.clientX, y: ev.clientY }
 }
 
 /** 右键菜单入口：沿用菜单自身坐标（略微内缩，避免与菜单重叠） */
@@ -624,22 +586,63 @@ function openConvertMenuAt(entry: FileEntry, x: number, y: number) {
   convertMenu.value = { entry, x: x + 8, y: y + 6 }
 }
 
-/** 预览页头按钮入口（模板不支持非空断言，收口到一个函数里） */
-function onConvertFromPane(ev: MouseEvent) {
-  if (state.selected) openConvertMenu(state.selected, ev)
+/** 同格式换位置：文本页签带未保存改动落新路径；其余（未开页签 / office / 二进制）字节拷贝盘上文件 */
+async function saveAsSameFormat(entry: FileEntry) {
+  const ext = (entry.ext || '').toLowerCase()
+  const t = state.tabs.find((x) => x.entry.path === entry.path)
+  const target = await save({
+    defaultPath: entry.name,
+    filters: ext ? [{ name: ext.toUpperCase(), extensions: [ext] }] : []
+  })
+  if (typeof target !== 'string' || !target) return
+  // ponytail: office 引擎内未保存的编辑不在 t.content 里，拷贝的是盘上版本；升级路径 = 先 saveOffice 再拷
+  const TEXT_KINDS = ['markdown', 'text', 'config', 'code', 'other']
+  const isTextTab = !!t && !t.stream && TEXT_KINDS.includes(t.entry.kind)
+  try {
+    if (isTextTab) await writeText(target, t.content)
+    else await writeFileBytes(target, new Uint8Array(await readFileBytes(entry.path)))
+  } catch (e) {
+    showToast('另存为失败: ' + String(e))
+    return
+  }
+  const name = target.split('/').pop() || target
+  bumpTree()
+  const dir = target.slice(0, target.lastIndexOf('/'))
+  if (dir && dir === state.currentDir) await openDir(dir)
+  await rebuildIndex(false)
+  if (isTextTab) {
+    t.entry = {
+      ...t.entry,
+      name,
+      path: target,
+      ext: (name.split('.').pop() || '').toLowerCase(),
+      kind: kindFromPath(target)
+    }
+    state.activeTabPath = target
+    state.selected = t.entry
+    t.dirty = false
+  } else {
+    await openConverted(target)
+  }
+  showToast('已另存为: ' + name)
 }
 
 async function pickConvertTarget(target: string) {
   const job = convertMenu.value
   convertMenu.value = null
   if (!job || converting.value) return
-  const { entry } = job
+  const ext = (job.entry.ext || '').toLowerCase()
+  if (target.toLowerCase() === ext) {
+    await saveAsSameFormat(job.entry)
+    return
+  }
   converting.value = true
   try {
+    // pdf 走前端所见即所得导出（内部自弹保存框）；其余统一「选格式 → 选保存路径 → 转换」
     const outPath =
       target === 'pdf'
-        ? await exportPdfFor(entry)
-        : (await convertFileFormat(entry.path, target)).output_path
+        ? await exportPdfFor(job.entry)
+        : await convertSaveAsTo(job.entry, target)
     if (!outPath) return
     showToast(`已转换: ${outPath.split('/').pop()}`)
     bumpTree()
@@ -651,6 +654,24 @@ async function pickConvertTarget(target: string) {
   } finally {
     converting.value = false
   }
+}
+
+/** 选保存位置后调后端转换写所选路径 */
+async function convertSaveAsTo(entry: FileEntry, target: string): Promise<string> {
+  const stem = entry.name.replace(/\.[^./]*$/, '')
+  const chosen = await save({
+    defaultPath: `${stem}.${target}`,
+    filters: [{ name: convertLabel(target), extensions: [target] }]
+  })
+  if (typeof chosen !== 'string' || !chosen) return ''
+  // 跨格式转换读的是盘上文件：用户选定目标位置后再把未保存改动落回源路径（取消则源文件不动）
+  const t = state.tabs.find((x) => x.entry.path === entry.path)
+  if (t?.dirty && t.content != null) {
+    await writeText(entry.path, t.content)
+    t.dirty = false
+  }
+  const res = await convertFileFormat(entry.path, target, chosen)
+  return res.output_path
 }
 
 /** pdf 目标：后端不生成 PDF（无渲染引擎），改由前端按预览样式栅格化导出 */
@@ -1344,7 +1365,7 @@ const ctxItems = computed<CtxItem[]>(() => {
   ]
   if (!e.is_dir) {
     items.push({
-      label: '转格式…',
+      label: '另存为…',
       action: () => {
         const m = ctxMenu.value
         if (m) openConvertMenuAt(e, m.x, m.y)
@@ -1520,8 +1541,7 @@ onMounted(init)
             @close-tabs="requestCloseTabs"
             @refresh-html="refreshHtmlPreview"
             @save="saveCurrent"
-            @save-as="saveAsCurrent"
-            @convert="onConvertFromPane"
+            @save-as="saveAsFromPane"
             @image-saved="onImageSaved"
             @update:content="content = $event"
             @close="closeDoc"
@@ -1650,7 +1670,7 @@ onMounted(init)
 
     <div v-if="toast" class="toast">{{ toast }}</div>
 
-    <!-- 转格式：目标格式浮层（预览页头按钮 / 右键菜单共用同一实例） -->
+    <!-- 另存为：目标格式浮层（预览页头按钮 / 右键菜单共用同一实例） -->
     <ConvertMenu
       v-if="convertMenu"
       :key="convertMenu.entry.path"

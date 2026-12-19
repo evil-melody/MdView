@@ -40,8 +40,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'save'): void
-  (e: 'save-as'): void
-  (e: 'convert', ev: MouseEvent): void
+  (e: 'save-as', ev: MouseEvent): void
   (e: 'update:content', v: string): void
   (e: 'close'): void
   (e: 'switch-tab', path: string): void
@@ -927,17 +926,11 @@ defineExpose({ saveOffice, savePdf, openFind })
           @click="emit('open-ai')"
         >AI 助手</button>
         <button
-          v-if="canEdit && !isOffice && !isPdf"
-          class="btn"
-          title="保存到其它位置"
-          @click="emit('save-as')"
-        >另存为</button>
-        <button
           v-if="entry && !isViewerKind && !isPdf && !streaming"
           class="btn"
-          title="转换为其它格式（md -> pdf / docx / html …）"
-          @click="emit('convert', $event)"
-        >转格式</button>
+          title="另存为：选择目标格式（同格式换位置 / 转 HTML / Word / PDF …）"
+          @click="emit('save-as', $event)"
+        >另存为</button>
         <button
           v-if="canEdit"
           class="btn primary"

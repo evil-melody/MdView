@@ -3,7 +3,8 @@
   line-height: 1.75;
   font-size: 15px;
   color: var(--text);
-  margin: 0 auto;
+  /* 禁 margin:auto：父级 .flex1 是 flex column，交叉轴 auto margin 取消 stretch，
+     正文按 shrink-to-fit 收缩居中 → 短文档（新建 md）呈窄条（实证 222/1440） */
   /* 超长不可断词（URL/Base64/压缩 JSON）也能折行，避免横向溢出被 .flex1 裁掉 */
   overflow-wrap: anywhere;
   word-break: break-word;
